@@ -1,0 +1,1 @@
+# No Python dependencies: the backend is Node.js (see package.json).

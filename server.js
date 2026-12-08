@@ -1,0 +1,61 @@
+require('dotenv').config();
+const express=require('express'),cors=require('cors'),mongoose=require('mongoose'),bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken'),path=require('path');
+const {User,Donation,Notification}=require('./models'),ai=require('../ai_modules');
+const app=express(),SECRET=process.env.JWT_SECRET||'dev-secret';
+app.use(cors(),express.json({limit:'100kb'}));
+const fail=(code,message)=>Object.assign(new Error(message),{code});
+const wrap=f=>(q,s)=>f(q,s).catch(e=>{const c=e.code>=400&&e.code<600?e.code:e.name==='ValidationError'||e.name==='CastError'?400:500;s.status(c).json({error:c===500?'Server error':e.message})});
+const auth=(...roles)=>async(q,s,n)=>{try{const u=await User.findById(jwt.verify((q.headers.authorization||'').split(' ')[1],SECRET).id);if(!u)throw 0;if(roles.length&&!roles.includes(u.role))return s.status(403).json({error:'Forbidden for your role'});q.user=u;n()}catch{s.status(401).json({error:'Please log in'})}};
+const notify=(user,message)=>Notification.create({user,message});
+const sweep=()=>Donation.updateMany({status:{$in:['available','requested','accepted','ready']},expiresAt:{$lt:new Date()}},{status:'expired'});
+const session=u=>({token:jwt.sign({id:u._id},SECRET,{expiresIn:'7d'}),user:{id:u._id,name:u.name,role:u.role,verified:u.verified}});
+
+app.post('/api/auth/register',wrap(async(q,s)=>{const b=q.body,email=String(b.email||'').toLowerCase();
+ if(!b.name||!/^\S+@\S+\.\S+$/.test(email)||String(b.password||'').length<6)throw fail(400,'Name, valid email and a 6+ character password are required');
+ if(!['donor','organizer','ngo','volunteer'].includes(b.role))throw fail(400,'Invalid role');
+ if(await User.findOne({email}))throw fail(409,'Email already registered');
+ s.status(201).json(session(await User.create({name:String(b.name),email,password:await bcrypt.hash(String(b.password),10),role:b.role,verified:b.role!=='ngo',address:b.address,lat:+b.lat||0,lng:+b.lng||0,accepts:Array.isArray(b.accepts)?b.accepts:[],capacity:+b.capacity||0})))}));
+app.post('/api/auth/login',wrap(async(q,s)=>{const u=await User.findOne({email:String(q.body.email||'').toLowerCase()});
+ if(!u||!await bcrypt.compare(String(q.body.password||''),u.password))throw fail(401,'Invalid email or password');s.json(session(u))}));
+
+app.get('/api/donations',auth(),wrap(async(q,s)=>{await sweep();const u=q.user,f={};
+ if(['donor','organizer'].includes(u.role))f.donor=u._id;
+ else if(u.role==='ngo')f.$or=[{status:'available'},{requestedBy:u._id}];
+ else if(u.role==='volunteer')f.$or=[{status:'ready'},{volunteer:u._id}];
+ if(q.query.category)f.category=String(q.query.category);
+ if(+q.query.minQty)f.quantity={$gte:+q.query.minQty};
+ s.json(await Donation.find(f).sort('-createdAt').populate('donor','name').limit(200))}));
+app.post('/api/donations',auth('donor','organizer'),wrap(async(q,s)=>{const b=q.body,exp=new Date(b.expiresAt);
+ if(!b.name||!b.category||!(+b.quantity>0)||isNaN(exp)||exp<=new Date())throw fail(400,'Name, category, quantity and a future safe-consumption deadline are required');
+ s.status(201).json(await Donation.create({donor:q.user._id,name:b.name,category:b.category,quantity:+b.quantity,preparedAt:b.preparedAt||undefined,expiresAt:exp,storage:b.storage,allergens:b.allergens,address:b.address,lat:+b.lat||0,lng:+b.lng||0,pickupTime:b.pickupTime,imageUrl:b.imageUrl}))}));
+app.post('/api/donations/:id/request',auth('ngo'),wrap(async(q,s)=>{
+ if(!q.user.verified)throw fail(403,'Your NGO account is not verified yet');
+ await sweep();
+ const d=await Donation.findOneAndUpdate({_id:q.params.id,status:'available'},{status:'requested',requestedBy:q.user._id},{new:true});
+ if(!d)throw fail(409,'Donation is no longer available');
+ await notify(d.donor,`${q.user.name} requested "${d.name}"`);s.json(d)}));
+const T={donor:{available:['cancelled'],requested:['accepted','available','cancelled'],accepted:['ready','cancelled']},volunteer:{ready:['picked'],picked:['delivered']}};T.organizer=T.donor;
+app.post('/api/donations/:id/status',auth('donor','organizer','volunteer'),wrap(async(q,s)=>{
+ await sweep();const u=q.user,to=q.body.status,d=await Donation.findById(q.params.id);
+ if(!d)throw fail(404,'Donation not found');
+ if(u.role==='volunteer'?(d.volunteer&&!d.volunteer.equals(u._id)):!d.donor.equals(u._id))throw fail(403,'Not your donation');
+ if(!(T[u.role][d.status]||[]).includes(to))throw fail(400,`Cannot change status from ${d.status} to ${to}`);
+ const ngo=d.requestedBy;if(to==='available')d.requestedBy=undefined;if(to==='picked')d.volunteer=u._id;
+ d.status=to;await d.save();
+ await Promise.all([d.donor,ngo].filter(x=>x&&!x.equals(u._id)).map(x=>notify(x,`"${d.name}" is now ${to}`)));s.json(d)}));
+app.get('/api/donations/:id/matches',auth('donor','organizer'),wrap(async(q,s)=>{
+ const d=await Donation.findOne({_id:q.params.id,donor:q.user._id});if(!d)throw fail(404,'Donation not found');
+ s.json({simulated:true,method:'rule-based scoring',matches:ai.matchNGOs(d,await User.find({role:'ngo',verified:true}))})}));
+app.get('/api/analytics',auth(),wrap(async(q,s)=>{await sweep();
+ const [us,st,ds]=await Promise.all([User.aggregate([{$group:{_id:'$role',n:{$sum:1}}}]),Donation.aggregate([{$group:{_id:'$status',n:{$sum:1},kg:{$sum:'$quantity'}}}]),Donation.find({createdAt:{$gte:new Date(Date.now()-14*864e5)}}).select('quantity createdAt')]);
+ const kg=k=>(st.find(x=>x._id===k)||{kg:0}).kg;
+ const daily=Array.from({length:14},(_,i)=>{const a=new Date();a.setHours(0,0,0,0);a.setDate(a.getDate()-13+i);const b=new Date(+a+864e5);return ds.filter(x=>x.createdAt>=a&&x.createdAt<b).reduce((t,x)=>t+x.quantity,0)});
+ s.json({users:Object.fromEntries(us.map(x=>[x._id,x.n])),donations:Object.fromEntries(st.map(x=>[x._id,x.n])),deliveredKg:kg('delivered'),history:daily,forecast:{simulated:true,method:'3-day moving average',next7Days:ai.forecast(daily)},impact:ai.impact(kg('delivered'))})}));
+app.get('/api/notifications',auth(),wrap(async(q,s)=>s.json(await Notification.find({user:q.user._id}).sort('-createdAt').limit(50))));
+app.post('/api/assistant',wrap(async(q,s)=>s.json(ai.ask(q.body.q))));
+app.get('/api/admin/users',auth('admin'),wrap(async(q,s)=>s.json(await User.find().select('-password').sort('-createdAt'))));
+app.patch('/api/admin/users/:id/verify',auth('admin'),wrap(async(q,s)=>{const u=await User.findOneAndUpdate({_id:q.params.id,role:'ngo'},{verified:true},{new:true}).select('-password');
+ if(!u)throw fail(404,'NGO not found');await notify(u._id,'Your NGO account has been verified. You can now request donations.');s.json(u)}));
+app.use(express.static(path.join(__dirname,'../frontend')));
+if(require.main===module)mongoose.connect(process.env.MONGO_URI||'mongodb://127.0.0.1:27017/foodbridge').then(()=>app.listen(process.env.PORT||5000,()=>console.log('FoodBridge running on http://localhost:'+(process.env.PORT||5000)))).catch(e=>{console.error('MongoDB connection failed:',e.message);process.exit(1)});
+module.exports=app;

@@ -1,0 +1,13 @@
+require('dotenv').config();
+const mongoose=require('mongoose'),bcrypt=require('bcryptjs'),{User,Donation,Notification}=require('../backend/models');
+(async()=>{await mongoose.connect(process.env.MONGO_URI||'mongodb://127.0.0.1:27017/foodbridge');
+ await Promise.all([User.deleteMany(),Donation.deleteMany(),Notification.deleteMany()]);
+ const h=p=>bcrypt.hashSync(p,10),mk=(name,email,role,x={})=>User.create({name,email,role,password:h(role==='admin'?'Admin@123':'Test@123'),verified:true,...x});
+ await mk('Admin','admin@foodbridge.test','admin');
+ const d=await mk('Spice Garden Restaurant','donor@foodbridge.test','donor',{address:'Race Course Ring Rd, Rajkot',lat:22.3039,lng:70.8022});
+ await mk('Hope Kitchen NGO','ngo@foodbridge.test','ngo',{address:'Kalawad Rd, Rajkot',lat:22.29,lng:70.77,accepts:['cooked','bakery','produce'],capacity:60});
+ await mk('Pending NGO','pending-ngo@foodbridge.test','ngo',{verified:false,address:'Rajkot',lat:22.31,lng:70.8,accepts:['packaged'],capacity:20});
+ await mk('Ravi Volunteer','volunteer@foodbridge.test','volunteer');
+ const hrs=n=>new Date(Date.now()+n*36e5);
+ await Donation.create([{donor:d._id,name:'Veg Biryani',category:'cooked',quantity:25,preparedAt:hrs(-1),expiresAt:hrs(5),storage:'Hot, covered containers',allergens:'Nuts, dairy',address:'Race Course Ring Rd, Rajkot',lat:22.3039,lng:70.8022,pickupTime:'6-8 PM'},{donor:d._id,name:'Fresh Bread Loaves',category:'bakery',quantity:12,preparedAt:hrs(-3),expiresAt:hrs(20),storage:'Room temperature',allergens:'Gluten',address:'Race Course Ring Rd, Rajkot',lat:22.3039,lng:70.8022,pickupTime:'All day'}]);
+ console.log('Seeded. See README for logins.');process.exit()})();
